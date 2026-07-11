@@ -569,6 +569,7 @@ struct hostapd_bss_config {
 	bool disable_11ac;
 	bool disable_11ax;
 	bool disable_11be;
+	bool disable_11bn;
 
 	/* IEEE 802.11v */
 	int time_advertisement;
@@ -1007,6 +1008,9 @@ struct hostapd_bss_config {
 	unsigned int pmksa_caching_privacy:1;
 	unsigned int eap_using_authentication_frames:1;
 #endif /* CONFIG_ENC_ASSOC  */
+#ifdef CONFIG_ROBUST_AV
+	bool enable_dscp_policy_capa;
+#endif /* CONFIG_ROBUST_AV */
 };
 
 /**
@@ -1244,6 +1248,13 @@ struct hostapd_config {
 	u8 eht_bw320_offset;
 	bool require_eht;
 #endif /* CONFIG_IEEE80211BE */
+
+	int ieee80211bn;
+#ifdef CONFIG_IEEE80211BN
+	bool require_uhr;
+	u8 dbe_bandwidth;
+	u16 dbe_punct_bitmap;
+#endif /* CONFIG_IEEE80211BN */
 
 	/* EHT enable/disable config from CHAN_SWITCH */
 #define CH_SWITCH_EHT_ENABLED BIT(0)

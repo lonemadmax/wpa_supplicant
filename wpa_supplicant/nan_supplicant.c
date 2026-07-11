@@ -1083,43 +1083,6 @@ static int wpas_nan_pasn_auth_status_cb(void *ctx, const u8 *peer_addr,
 }
 
 
-static int wpas_nan_set_group_key_cb(void *ctx, enum wpa_alg alg,
-				     const u8 *addr, int key_idx, const u8 *seq,
-				     const u8 *key, size_t key_len,
-				     enum key_flag key_flags)
-{
-	struct wpa_supplicant *wpa_s = ctx;
-
-	return wpa_drv_set_key(wpa_s, -1, alg, addr, key_idx, 0,
-			       seq, RSN_PN_LEN, key, key_len, key_flags);
-}
-
-
-static int wpas_nan_get_seqnum_cb(void *ctx, int key_idx, u8 *seq,
-				  const u8 *ndi_addr)
-{
-	struct wpa_supplicant *wpa_s = ctx;
-
-	if (ndi_addr) {
-		wpa_s = wpas_nan_get_ndi_iface(wpa_s, ndi_addr);
-		if (!wpa_s) {
-			wpa_printf(MSG_DEBUG,
-				   "NAN: No NDI interface found for address "
-				   MACSTR, MAC2STR(ndi_addr));
-			return -1;
-		}
-
-		/* If the NDI GTK is not installed yet, RSC is 0 */
-		if (!wpa_s->ndi_gtk.id) {
-			os_memset(seq, 0, WPA_KEY_RSC_LEN);
-			return 0;
-		}
-	}
-
-	return wpa_drv_get_seqnum(wpa_s, NULL, key_idx, seq);
-}
-
-
 static int wpas_nan_update_pairing_credentials_cb(void *ctx, const u8 *nik,
 						  size_t nik_len,
 						  int cipher_ver,
@@ -1287,6 +1250,43 @@ wpas_nan_pasn_pairing_request_cb(void *ctx, const u8 *peer_nmi, u8 csid,
 #endif /* CONFIG_PASN */
 
 
+static int wpas_nan_set_group_key_cb(void *ctx, enum wpa_alg alg,
+				     const u8 *addr, int key_idx, const u8 *seq,
+				     const u8 *key, size_t key_len,
+				     enum key_flag key_flags)
+{
+	struct wpa_supplicant *wpa_s = ctx;
+
+	return wpa_drv_set_key(wpa_s, -1, alg, addr, key_idx, 0,
+			       seq, RSN_PN_LEN, key, key_len, key_flags);
+}
+
+
+static int wpas_nan_get_seqnum_cb(void *ctx, int key_idx, u8 *seq,
+				  const u8 *ndi_addr)
+{
+	struct wpa_supplicant *wpa_s = ctx;
+
+	if (ndi_addr) {
+		wpa_s = wpas_nan_get_ndi_iface(wpa_s, ndi_addr);
+		if (!wpa_s) {
+			wpa_printf(MSG_DEBUG,
+				   "NAN: No NDI interface found for address "
+				   MACSTR, MAC2STR(ndi_addr));
+			return -1;
+		}
+
+		/* If the NDI GTK is not installed yet, RSC is 0 */
+		if (!wpa_s->ndi_gtk.id) {
+			os_memset(seq, 0, WPA_KEY_RSC_LEN);
+			return 0;
+		}
+	}
+
+	return wpa_drv_get_seqnum(wpa_s, NULL, key_idx, seq);
+}
+
+
 static int wpas_nan_get_peer_inactivity(void *ctx, const u8 *local_ndi,
 					const u8 *peer_ndi)
 {
@@ -1394,15 +1394,29 @@ int wpas_nan_init(struct wpa_supplicant *wpa_s)
 			   nan.security_capab);
 	}
 
-	/*
-	 * TODO: Set the device capabilities based on configuration and driver
-	 * data. For now do not set 'n_antennas', 'channel_switch_time' and
-	 * 'capa', i.e., indicating that the information is not available. This
-	 * information should also be retrieved from the driver.
-	 */
 	nan.dev_capa.cdw_info =
 		((1 << NAN_CDW_INFO_2G_POS) & NAN_CDW_INFO_2G_MASK) |
 		((1 << NAN_CDW_INFO_5G_POS) & NAN_CDW_INFO_5G_MASK);
+
+	/*
+	 * Wi-Fi Aware spec v4.0, Table 80 defines the 2.4 GHz and 5 GHz CDW
+	 * Override Map ID fields as mandatory without any option to indicate
+	 * "applies for all" as in other places in the specification that use
+	 * map_ids. At this stage we don't have a local schedule yet, so we will
+	 * be referencing non-existent map_id.
+	 *
+	 * In case of a single radio devices all maps will be using map_id 1,
+	 * so we can already configure it. Otherwise, we have no choice but to
+	 * leave it unassigned and let this field be updated when the schedule
+	 * is configured.
+	 *
+	 * TODO: Dual radio devices may want to properly query this information
+	 * from the driver/device.
+	 */
+	if (wpa_s->nan_capa.num_radios == 1) {
+		nan.dev_capa.cdw_info |= 0x1 << NAN_CDW_INFO_2G_OVERRIDE_POS;
+		nan.dev_capa.cdw_info |= 0x1 << NAN_CDW_INFO_5G_OVERRIDE_POS;
+	}
 
 	nan.dev_capa.supported_bands = NAN_DEV_CAPA_SBAND_2G;
 	if (wpa_s->nan_capa.drv_flags &
@@ -1928,6 +1942,11 @@ int wpas_nan_set(struct wpa_supplicant *wpa_s, char *cmd)
 		nan_de_set_tx_mcast_follow_up_prot(wpa_s->nan_de, val);
 		return 0;
 	}
+
+	if (os_strcmp("force_conditional_sched", cmd) == 0) {
+		wpa_s->nan_force_conditional_sched = !!atoi(param);
+		return 0;
+	}
 #endif /* CONFIG_TESTING_OPTIONS */
 
 	if (os_strcmp("max_ndl_idle_period", cmd) == 0) {
@@ -2099,6 +2118,7 @@ int wpas_nan_sched_config_map(struct wpa_supplicant *wpa_s, const char *cmd)
 	int shared_freqs_count, unused_freqs_count, ret = -1;
 	struct bitfield *bf_total;
 	unsigned int expected_bitmap_len;
+	bool cdw_overwrite_2g = false, cdw_overwrite_5g = false;
 
 	if (!wpas_nan_ndp_allowed(wpa_s))
 		return -1;
@@ -2176,9 +2196,17 @@ int wpas_nan_sched_config_map(struct wpa_supplicant *wpa_s, const char *cmd)
 		goto out;
 	}
 
-	/* Parse freq:timebitmap pairs */
+	/* Parse freq:timebitmap pairs and optional CDW overwrite flags */
 	pos++;
 	while ((token = str_token(pos, " ", &context))) {
+		if (os_strcmp(token, "cdw_overwrite_low_band") == 0) {
+			cdw_overwrite_2g = true;
+			continue;
+		}
+		if (os_strcmp(token, "cdw_overwrite_high_band") == 0) {
+			cdw_overwrite_5g = true;
+			continue;
+		}
 		int j, i = sched_cfg->num_channels;
 		struct bitfield *bf_chan = NULL;
 		char *colon = os_strchr(token, ':');
@@ -2355,6 +2383,13 @@ int wpas_nan_sched_config_map(struct wpa_supplicant *wpa_s, const char *cmd)
 		os_memset(sched_cfg, 0, sizeof(*sched_cfg));
 		wpas_nan_update_local_schedule(wpa_s);
 	}
+
+	/* Update CDW overwrite map_id for the specified band */
+	if (cdw_overwrite_2g || cdw_overwrite_5g)
+		nan_set_cdw_overwrite(wpa_s->nan,
+				      cdw_overwrite_2g ? map_id : -1,
+				      cdw_overwrite_5g ? map_id : -1);
+
 out:
 	os_free(bf_total);
 	os_free(shared_freqs);
@@ -2412,6 +2447,7 @@ wpas_nan_fill_ndp_schedule_chan(struct wpa_supplicant *wpa_s,
 				const struct nan_schedule_channel *chan)
 {
 	struct nan_chan_schedule *chan_sched;
+	struct nan_time_bitmap *tbm;
 	const u8 *bitmap_data;
 	size_t bitmap_len;
 
@@ -2439,11 +2475,21 @@ wpas_nan_fill_ndp_schedule_chan(struct wpa_supplicant *wpa_s,
 	chan_sched->chan.center_freq2 = chan->center_freq2;
 	chan_sched->chan.bandwidth = chan->bandwidth;
 
-	chan_sched->committed.duration = wpa_s->nan_capa.slot_duration >> 5;
-	chan_sched->committed.period = ffs(wpa_s->nan_capa.schedule_period) - 7;
-	chan_sched->committed.offset = 0;
-	chan_sched->committed.len = bitmap_len;
-	os_memcpy(chan_sched->committed.bitmap, bitmap_data, bitmap_len);
+	tbm = &chan_sched->committed;
+#ifdef CONFIG_TESTING_OPTIONS
+	if (wpa_s->nan_force_conditional_sched) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN: Using conditional TBM for schedule channel");
+		tbm = &chan_sched->conditional;
+	}
+#endif /* CONFIG_TESTING_OPTIONS */
+
+	tbm->duration = wpa_s->nan_capa.slot_duration >> 5;
+	tbm->period = ffs(wpa_s->nan_capa.schedule_period) - 7;
+	tbm->offset = 0;
+	tbm->len = bitmap_len;
+	os_memcpy(tbm->bitmap, bitmap_data, bitmap_len);
+
 	wpa_printf(MSG_DEBUG,
 		   "NAN: NDP schedule channel added: map_id=%d freq=%d center_freq1=%d center_freq2=%d bandwidth=%d",
 		   chan_sched->map_id,
@@ -2559,6 +2605,7 @@ static int wpas_nan_select_ndc_copy_peers(struct wpa_supplicant *wpa_s,
 static int wpas_nan_select_ndc(struct wpa_supplicant *wpa_s,
 			       struct nan_ndp_params *ndp)
 {
+	struct nan_time_bitmap *tbm;
 	int i;
 
 	/* NDC attribute in request is optional, let the peer decide */
@@ -2570,8 +2617,16 @@ static int wpas_nan_select_ndc(struct wpa_supplicant *wpa_s,
 	    ndp->u.resp.status == NAN_NDP_STATUS_ACCEPTED)
 		return wpas_nan_select_ndc_copy_peers(wpa_s, ndp);
 
-	os_memcpy(&ndp->sched.ndc, &ndp->sched.chans[0].committed,
-		  sizeof(ndp->sched.ndc));
+	tbm = &ndp->sched.chans[0].committed;
+#ifdef CONFIG_TESTING_OPTIONS
+	if (wpa_s->nan_force_conditional_sched) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN: Using conditional TBM for NDC selection");
+		tbm = &ndp->sched.chans[0].conditional;
+	}
+#endif /* CONFIG_TESTING_OPTIONS */
+
+	os_memcpy(&ndp->sched.ndc, tbm, sizeof(ndp->sched.ndc));
 	os_memset(ndp->sched.ndc.bitmap, 0, sizeof(ndp->sched.ndc.bitmap));
 	ndp->sched.ndc_map_id = ndp->sched.chans[0].map_id;
 
@@ -2590,14 +2645,13 @@ static int wpas_nan_select_ndc(struct wpa_supplicant *wpa_s,
 		byte_idx = dw_bit / 8;
 		bit_in_byte = dw_bit % 8;
 
-		if (ndp->sched.chans[0].committed.bitmap[byte_idx] &
-		    BIT(bit_in_byte)) {
+		if (tbm->bitmap[byte_idx] & BIT(bit_in_byte)) {
 			ndp->sched.ndc.bitmap[byte_idx] = BIT(bit_in_byte);
 			return 0;
 		}
 	} else if (ndp->sched.chans[0].chan.freq == 2437 &&
 		   wpa_s->nan_capa.slot_duration == 16) {
-		if (ndp->sched.chans[0].committed.bitmap[0] & 0x02) {
+		if (tbm->bitmap[0] & 0x02) {
 			ndp->sched.ndc.bitmap[0] = 0x02;
 			return 0;
 		}
@@ -2605,10 +2659,9 @@ static int wpas_nan_select_ndc(struct wpa_supplicant *wpa_s,
 
 	/* For other cases, select the first available slot */
 	for (i = 0; i < NAN_TIME_BITMAP_MAX_LEN; i++) {
-		if (ndp->sched.chans[0].committed.bitmap[i]) {
+		if (tbm->bitmap[i]) {
 			ndp->sched.ndc.bitmap[i] =
-				ndp->sched.chans[0].committed.bitmap[i] &
-				(~ndp->sched.chans[0].committed.bitmap[i] + 1);
+				tbm->bitmap[i] & (~tbm->bitmap[i] + 1);
 			break;
 		}
 	}
@@ -2700,6 +2753,32 @@ static int wpas_nan_fill_nd_pmk(struct wpa_supplicant *wpa_s,
 		return -1;
 	}
 
+	/*
+	 * Get service ID from the local handle (subscribe on
+	 * requester and publish on responder)
+	 */
+	if (!nan_de_is_valid_instance_id(wpa_s->nan_de, handle,
+					 ndp->type == NAN_NDP_ACTION_RESP,
+					 service_id)) {
+		wpa_printf(MSG_INFO,
+			   "NAN: Invalid service instance handle: %d",
+			   handle);
+		return -1;
+	}
+
+	/*
+	 * For NDP response (publisher side), check if the requested CSID
+	 * is supported by the service (including open/NAN_CS_NONE).
+	 */
+	if (ndp->type == NAN_NDP_ACTION_RESP &&
+	    !nan_de_service_supports_csid(wpa_s->nan_de, handle,
+					  ndp->sec.csid)) {
+		wpa_printf(MSG_DEBUG,
+			   "NAN: CSID %d not supported by service",
+			   ndp->sec.csid);
+		return -1;
+	}
+
 	if (ndp->sec.csid == NAN_CS_NONE)
 		return 0;
 
@@ -2717,32 +2796,6 @@ static int wpas_nan_fill_nd_pmk(struct wpa_supplicant *wpa_s,
 	if ((!pwd || os_strlen(pwd) == 0) && (!pmk || os_strlen(pmk) == 0)) {
 		wpa_printf(MSG_INFO,
 			   "NAN: Password/PMK required for CSID %d",
-			   ndp->sec.csid);
-		return -1;
-	}
-
-	/*
-	 * Get service ID from the local handle (subscribe on
-	 * requester and publish on responder)
-	 */
-	if (!nan_de_is_valid_instance_id(wpa_s->nan_de, handle,
-					 ndp->type == NAN_NDP_ACTION_RESP,
-					 service_id)) {
-		wpa_printf(MSG_INFO,
-			   "NAN: Invalid service instance handle: %d",
-			   handle);
-		return -1;
-	}
-
-	/*
-	 * For NDP response (publisher side), check if the requested CSID is in
-	 * the service's advertised cipher suite list.
-	 */
-	if (ndp->type == NAN_NDP_ACTION_RESP &&
-	    !nan_de_service_supports_csid(wpa_s->nan_de, handle,
-					  ndp->sec.csid)) {
-		wpa_printf(MSG_DEBUG,
-			   "NAN: Requested CSID %d not advertised by service",
 			   ndp->sec.csid);
 		return -1;
 	}
@@ -4869,6 +4922,7 @@ void wpas_nan_usd_state_change_notif(struct wpa_supplicant *wpa_s)
 }
 
 
+#ifdef CONFIG_NAN
 static struct wpa_supplicant *
 wpas_nan_get_mgmt_iface(struct wpa_supplicant *wpa_s)
 {
@@ -4882,6 +4936,7 @@ wpas_nan_get_mgmt_iface(struct wpa_supplicant *wpa_s)
 
 	return wpa_s;
 }
+#endif /* CONFIG_NAN */
 
 
 int wpas_nan_tx_status(struct wpa_supplicant *wpa_s,
@@ -4932,7 +4987,6 @@ void wpas_nan_rx_naf(struct wpa_supplicant *wpa_s,
 
 	nan_action_rx(wpa_s->nan, mgmt, len);
 }
-#endif /* CONFIG_NAN */
 
 
 void wpas_nan_data_interface_removed(struct wpa_supplicant *wpa_s)
@@ -4946,3 +5000,4 @@ void wpas_nan_data_interface_removed(struct wpa_supplicant *wpa_s)
 	if (nan_dev_wpas)
 		nan_terminate_ndi_ndps(nan_dev_wpas->nan, wpa_s->own_addr);
 }
+#endif /* CONFIG_NAN */

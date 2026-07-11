@@ -737,6 +737,7 @@ static int wpa_config_parse_alt_sae_password_ids(const struct parse_data *data,
 
 	if (!value[0]) {
 		wpabuf_array_free(ssid->alt_sae_password_ids);
+		ssid->alt_sae_password_ids = NULL;
 		return 0;
 	}
 
@@ -2943,6 +2944,7 @@ static const struct parse_data ssid_fields[] = {
 	{ INT_RANGE(transition_disable, 0, 255) },
 	{ INT_RANGE(sae_pk, 0, 2) },
 	{ INT_RANGE(disable_eht, 0, 1)},
+	{ INT_RANGE(disable_uhr, 0, 1)},
 	{ INT_RANGE(enable_4addr_mode, 0, 1)},
 	{ INT_RANGE(max_idle, 0, 65535)},
 	{ BOOL(ssid_protection)},

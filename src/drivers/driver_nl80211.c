@@ -539,6 +539,8 @@ static void nl80211_deliver_pending_events(void *eloop_ctx, void *data)
 	if (dl_list_empty(&global->pending_events))
 		return;
 
+	global->delivering_pending_events = true;
+
 	dl_list_init(&pending_events);
 
 	global->pending_events.next->prev = &pending_events;
@@ -555,6 +557,8 @@ static void nl80211_deliver_pending_events(void *eloop_ctx, void *data)
 		event->handler(event->msg, event->data);
 		nl80211_remove_pending_event(event);
 	}
+
+	global->delivering_pending_events = false;
 }
 
 
@@ -575,9 +579,20 @@ int nl80211_reply_hook(struct nl80211_global *global, struct nl_msg *msg,
 		 * to read the socket again (it should usually, but it may not
 		 * if multiple timeouts have expired). As such, check here if
 		 * there are already pending events, and if there are, queue
-		 * this one.
+		 * this one to preserve delivery order.
+		 *
+		 * However, if we are already inside
+		 * nl80211_deliver_pending_events(), do not re-queue events
+		 * triggered by event handlers. Re-queuing during delivery
+		 * causes events to accumulate across command cycles. When the
+		 * accumulated event count is large enough, a re-queued event's
+		 * sequence number eventually matches the reply_seq of a
+		 * concurrent send_and_recv_glb() call, causing the reply
+		 * handler to fire with the wrong message and corrupt the
+		 * caller's stack.
 		 */
-		if (!dl_list_empty(&global->pending_events))
+		if (!dl_list_empty(&global->pending_events) &&
+		    !global->delivering_pending_events)
 			goto queue_event;
 
 		return NL_OK;
@@ -3754,6 +3769,7 @@ static void wpa_driver_nl80211_deinit(struct i802_bss *bss)
 		nl80211_mgmt_unsubscribe(bss, "deinit");
 		nl80211_del_non_netdev(bss);
 	}
+	nl80211_put_wiphy_data_ap(bss);
 
 	nl80211_destroy_bss(drv->first_bss);
 
@@ -6080,6 +6096,15 @@ static int wpa_driver_nl80211_set_ap(void *priv,
 		goto fail;
 #endif /* CONFIG_IEEE80211AX */
 
+#ifdef CONFIG_IEEE80211BN
+	if (params->uhr_oper &&
+	    nla_put(msg, NL80211_ATTR_UHR_OPERATION,
+		    /* nl80211 wants it without the extended element header */
+		    params->uhr_oper[1] - 1,
+		    params->uhr_oper + 3))
+		goto fail;
+#endif /* CONFIG_IEEE80211BN */
+
 #ifdef CONFIG_SAE
 	if (wpa_key_mgmt_sae(params->key_mgmt_suites) &&
 	    nl80211_put_sae_pwe(msg, params->sae_pwe) < 0)
@@ -6352,6 +6377,14 @@ static int wpa_driver_nl80211_sta_add(void *priv,
 				    params->eht_capab, params->eht_capab_len);
 			if (nla_put(msg, NL80211_ATTR_EHT_CAPABILITY,
 				    params->eht_capab_len, params->eht_capab))
+				goto fail;
+		}
+
+		if (params->uhr_capab) {
+			wpa_hexdump(MSG_DEBUG, "  * uhr_capab",
+				    params->uhr_capab, params->uhr_capab_len);
+			if (nla_put(msg, NL80211_ATTR_UHR_CAPABILITY,
+				    params->uhr_capab_len, params->uhr_capab))
 				goto fail;
 		}
 
@@ -7292,6 +7325,12 @@ static int nl80211_ht_vht_overrides(struct nl_msg *msg,
 	if (params->disable_eht) {
 		wpa_printf(MSG_DEBUG, "  * EHT disabled");
 		if (nla_put_flag(msg, NL80211_ATTR_DISABLE_EHT))
+			return -1;
+	}
+
+	if (params->disable_uhr) {
+		wpa_printf(MSG_DEBUG, "  * UHR disabled");
+		if (nla_put_flag(msg, NL80211_ATTR_DISABLE_UHR))
 			return -1;
 	}
 

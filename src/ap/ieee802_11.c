@@ -62,6 +62,7 @@
 #include "comeback_token.h"
 #include "nan_usd_ap.h"
 #include "pasn/pasn_common.h"
+#include "robust_av.h"
 
 
 #ifdef CONFIG_FILS
@@ -154,6 +155,11 @@ static size_t hostapd_supp_rates(struct hostapd_data *hapd, u8 *buf)
 	if (hapd->iconf->ieee80211be && hapd->iconf->require_eht)
 		*pos++ = 0x80 | BSS_MEMBERSHIP_SELECTOR_EHT_PHY;
 #endif /* CONFIG_IEEE80211BE */
+
+#ifdef CONFIG_IEEE80211BN
+	if (hapd->iconf->ieee80211bn && hapd->iconf->require_uhr)
+		*pos++ = 0x80 | BSS_MEMBERSHIP_SELECTOR_UHR_PHY;
+#endif /* CONFIG_IEEE80211BN */
 
 #ifdef CONFIG_SAE
 	if ((hapd->conf->sae_pwe == SAE_PWE_HASH_TO_ELEMENT ||
@@ -5542,6 +5548,23 @@ static int __check_assoc_ies(struct hostapd_data *hapd, struct sta_info *sta,
 		}
 	}
 #endif /* CONFIG_IEEE80211BE */
+#ifdef CONFIG_IEEE80211BN
+	if (hostapd_is_uhr_enabled(hapd)) {
+		resp = copy_sta_uhr_capab(hapd, sta, IEEE80211_MODE_AP,
+					  elems->uhr_capabilities,
+					  elems->uhr_capabilities_len);
+		if (resp != WLAN_STATUS_SUCCESS)
+			return resp;
+
+		if (hapd->iconf->require_uhr && !(sta->flags & WLAN_STA_UHR)) {
+			hostapd_logger(hapd, sta->addr,
+				       HOSTAPD_MODULE_IEEE80211,
+				       HOSTAPD_LEVEL_INFO,
+				       "Station does not support mandatory UHR PHY - reject association");
+			return WLAN_STATUS_DENIED_UHR_NOT_SUPPORTED;
+		}
+	}
+#endif /* CONFIG_IEEE80211BN */
 
 #ifdef CONFIG_P2P
 	if (elems->p2p && ies && ies_len) {
@@ -6159,8 +6182,11 @@ static int check_assoc_ies(struct hostapd_data *hapd, struct sta_info *sta,
 #ifdef CONFIG_IEEE80211BE
 
 void ieee80211_ml_build_assoc_resp(struct hostapd_data *hapd,
-				   struct mld_link_info *link)
+				   struct mld_link_info *link,
+				   struct sta_info *sta)
 {
+	struct hostapd_data *assoc_hapd;
+	struct sta_info *assoc_sta;
 	u8 buf[EHT_ML_MAX_STA_PROF_LEN];
 	u8 *p = buf;
 	size_t buflen = sizeof(buf);
@@ -6201,8 +6227,81 @@ void ieee80211_ml_build_assoc_resp(struct hostapd_data *hapd,
 	}
 
 	p = hostapd_eid_ext_capab(hapd, p, false);
+
+
+	assoc_sta = hostapd_ml_get_assoc_sta(hapd, sta, &assoc_hapd);
+	if (assoc_sta && hapd != assoc_hapd) {
+		const u8 *rsnxe, *assoc_rsnxe;
+#ifdef CONFIG_ENC_ASSOC
+		const u8 *rsne, *assoc_rsne;
+#endif /* CONFIG_ENC_ASSOC */
+		u8 ie_count = 0, non_inherit_ie[2];
+
+		rsnxe = hostapd_wpa_ie(hapd, WLAN_EID_RSNX);
+		assoc_rsnxe = hostapd_wpa_ie(assoc_hapd, WLAN_EID_RSNX);
+#ifdef CONFIG_ENC_ASSOC
+		rsne = hostapd_wpa_ie(hapd, WLAN_EID_RSN);
+		assoc_rsne = hostapd_wpa_ie(assoc_hapd, WLAN_EID_RSN);
+#endif /* CONFIG_ENC_ASSOC */
+
+		if (assoc_hapd->conf->rsn_override_omit_rsnxe)
+			goto omit_rsnxe;
+
+		if (assoc_rsnxe && !rsnxe)
+			non_inherit_ie[ie_count++] = WLAN_EID_RSNX;
+
+		if ((!assoc_rsnxe && rsnxe) ||
+		    (rsnxe && assoc_rsnxe &&
+		     (rsnxe[1] != assoc_rsnxe[1] ||
+		      os_memcmp(rsnxe, assoc_rsnxe, 2 + rsnxe[1]) != 0))) {
+			size_t rsnx_ie_len;
+
+			rsnx_ie_len = 2 + rsnxe[1];
+			if ((size_t) (buf + buflen - p) >= rsnx_ie_len) {
+				os_memcpy(p, rsnxe, rsnx_ie_len);
+				p += rsnx_ie_len;
+			}
+		}
+omit_rsnxe:
+#ifdef CONFIG_ENC_ASSOC
+		if (ap_sta_is_epp(sta) &&
+		    wpa_auth_ap_sta_support_assoc_enc(sta->wpa_sm)) {
+			if ((rsne && assoc_rsne &&
+			     (rsne[1] != assoc_rsne[1] ||
+			      os_memcmp(rsne, assoc_rsne, 2 + rsne[1]) != 0))) {
+				size_t rsn_ie_len;
+
+				rsn_ie_len = 2 + rsne[1];
+				if ((size_t) (buf + buflen - p) >= rsn_ie_len) {
+					os_memcpy(p, rsne, rsn_ie_len);
+					p += rsn_ie_len;
+				}
+			}
+		}
+#endif /* CONFIG_ENC_ASSOC */
+		if (ie_count) {
+			*p++ = WLAN_EID_EXTENSION;
+			*p++ = 2 + ie_count + 1;
+			*p++ = WLAN_EID_EXT_NON_INHERITANCE;
+			*p++ = ie_count;
+			os_memcpy(p, non_inherit_ie, ie_count);
+			p += ie_count;
+			*p++ = 0; /* No Element ID Extension List */
+		}
+	}
+
+#ifdef CONFIG_IEEE80211BN
+	if (hostapd_is_uhr_enabled(hapd)) {
+		p = hostapd_eid_uhr_capab(hapd, p, IEEE80211_MODE_AP);
+		p = hostapd_eid_uhr_operation(hapd, p, false);
+	}
+#endif /* CONFIG_IEEE80211BN */
+
 	p = hostapd_eid_mbo(hapd, p, buf + buflen - p);
 	p = hostapd_eid_wmm(hapd, p);
+
+	if (sta)
+		p = hostapd_eid_wfa_capab(hapd, sta, p);
 
 	if (hapd->conf->assocresp_elements &&
 	    (size_t) (buf + buflen - p) >=
@@ -6339,7 +6438,7 @@ out:
 	link->status = status;
 
 	if (!offload && type != LINK_PARSE_RECONF)
-		ieee80211_ml_build_assoc_resp(hapd, link);
+		ieee80211_ml_build_assoc_resp(hapd, link, sta);
 
 	wpa_printf(MSG_DEBUG, "MLD: link: status=%u", status);
 	if (status != WLAN_STATUS_SUCCESS) {
@@ -6421,12 +6520,12 @@ int hostapd_process_assoc_ml_info(struct hostapd_data *hapd,
 
 			link->status = WLAN_STATUS_UNSPECIFIED_FAILURE;
 			if (!offload)
-				ieee80211_ml_build_assoc_resp(hapd, link);
+				ieee80211_ml_build_assoc_resp(hapd, link, sta);
 		} else if (tx_link_status != WLAN_STATUS_SUCCESS) {
 			/* TX link rejected the connection */
 			link->status = WLAN_STATUS_DENIED_TX_LINK_NOT_ACCEPTED;
 			if (!offload)
-				ieee80211_ml_build_assoc_resp(hapd, link);
+				ieee80211_ml_build_assoc_resp(hapd, link, sta);
 		} else {
 			if (ieee80211_ml_process_link(
 				    bss, sta, link, ies, ies_len,
@@ -6471,6 +6570,7 @@ static int add_associated_sta(struct hostapd_data *hapd,
 	struct ieee80211_vht_capabilities vht_cap;
 	struct ieee80211_he_capabilities he_cap;
 	struct ieee80211_eht_capabilities eht_cap;
+	struct ieee80211_uhr_capabilities uhr_cap;
 	int set = 1;
 	const u8 *mld_link_addr = NULL;
 	bool mld_link_sta = false, epp_sta = false;
@@ -6552,6 +6652,11 @@ static int add_associated_sta(struct hostapd_data *hapd,
 		hostapd_get_eht_capab(hapd, sta->eht_capab, &eht_cap,
 				      sta->eht_capab_len);
 #endif /* CONFIG_IEEE80211BE */
+#ifdef CONFIG_IEEE80211BN
+	if (sta->flags & WLAN_STA_UHR)
+		hostapd_get_uhr_capab(hapd, sta->uhr_capab, &uhr_cap,
+				      sta->uhr_capab_len);
+#endif /* CONFIG_IEEE80211BN */
 
 	/*
 	 * Add the station with forced WLAN_STA_ASSOC flag. The sta->flags
@@ -6567,6 +6672,8 @@ static int add_associated_sta(struct hostapd_data *hapd,
 			    sta->flags & WLAN_STA_HE ? sta->he_capab_len : 0,
 			    sta->flags & WLAN_STA_EHT ? &eht_cap : NULL,
 			    sta->flags & WLAN_STA_EHT ? sta->eht_capab_len : 0,
+			    sta->flags & WLAN_STA_UHR ? &uhr_cap : NULL,
+			    sta->flags & WLAN_STA_UHR ? sta->uhr_capab_len : 0,
 			    sta->he_6ghz_capab,
 			    sta->flags | WLAN_STA_ASSOC, sta->qosinfo,
 			    sta->vht_opmode, sta->p2p_ie ? 1 : 0,
@@ -6628,6 +6735,12 @@ static u16 send_assoc_resp(struct hostapd_data *hapd, struct sta_info *sta,
 			buflen += hostapd_eid_eht_ml_tid_to_link_map_len(hapd);
 	}
 #endif /* CONFIG_IEEE80211BE */
+#ifdef CONFIG_IEEE80211BN
+	if (hostapd_is_uhr_enabled(hapd)) {
+		buflen += hostapd_eid_uhr_capab_len(hapd, IEEE80211_MODE_AP);
+		buflen += 3 + IEEE80211_UHR_OPER_MAX_SIZE;
+	}
+#endif /* CONFIG_IEEE80211BN */
 
 	buf = os_zalloc(buflen);
 	if (!buf) {
@@ -6790,6 +6903,13 @@ rsnxe_done:
 	}
 #endif /* CONFIG_IEEE80211BE */
 
+#ifdef CONFIG_IEEE80211BN
+	if (hostapd_is_uhr_enabled(hapd)) {
+		p = hostapd_eid_uhr_capab(hapd, p, IEEE80211_MODE_AP);
+		p = hostapd_eid_uhr_operation(hapd, p, false);
+	}
+#endif /* CONFIG_IEEE80211BN */
+
 #ifdef CONFIG_OWE
 	if (((hapd->conf->wpa_key_mgmt | hapd->conf->rsn_override_key_mgmt |
 	      hapd->conf->rsn_override_key_mgmt_2) & WPA_KEY_MGMT_OWE) &&
@@ -6821,6 +6941,14 @@ rsnxe_done:
 	     sta->auth_alg == WLAN_AUTH_802_1X) &&
 	    wpa_auth_ap_sta_support_assoc_enc(sta->wpa_sm) &&
 	    status_code == WLAN_STATUS_SUCCESS) {
+		/* Ensure GMK/Counter are initialized before the Key Delivery
+		 * element is built. For auth-frame STAs the normal 4-way
+		 * handshake path (SM_STATE AUTHENTICATION2) is skipped, so
+		 * wpa_group_ensure_init() must be called here instead.
+		 * Without this, the first non-auth-frame STA that connects
+		 * later triggers a GTK rotation that is unknown to this STA,
+		 * breaking broadcast frame reception. */
+		wpa_auth_ensure_group_init(sta->wpa_sm);
 		reply->frame_control |= WLAN_FC_PROTECTED;
 
 #ifdef CONFIG_PMKSA_PRIVACY
@@ -6961,6 +7089,7 @@ rsnxe_done:
 #endif /* CONFIG_P2P_MANAGER */
 
 	p = hostapd_eid_mbo(hapd, p, buf + buflen - p);
+	p = hostapd_eid_wfa_capab(hapd, sta, p);
 
 	if (hapd->conf->assocresp_elements &&
 	    (size_t) (buf + buflen - p) >=
@@ -7339,7 +7468,7 @@ static void handle_assoc(struct hostapd_data *hapd,
 			hostapd_logger(hapd, mgmt->sa,
 				       HOSTAPD_MODULE_IEEE80211,
 				       HOSTAPD_LEVEL_INFO,
-				       "Station tried to associate before authentication (aid=%d flags=0x%x)",
+				       "Station tried to associate before authentication (aid=%d flags=0x%llx)",
 				       sta ? sta->aid : -1,
 				       sta ? sta->flags : 0);
 			send_deauth(hapd, mgmt->sa,
@@ -7849,6 +7978,36 @@ static void handle_beacon(struct hostapd_data *hapd,
 }
 
 
+#ifdef CONFIG_ROBUST_AV
+static void hostapd_dscp_action(struct hostapd_data *hapd, struct sta_info *sta,
+				const u8 *pos, const u8 *end)
+{
+	u8 subtype;
+
+	if (!hapd->conf->enable_dscp_policy_capa)
+		return;
+
+	if (end - pos < 1) {
+		wpa_printf(MSG_DEBUG, "DSCP Action: Frame too short");
+		return;
+	}
+
+	subtype = *pos++;
+	switch (subtype) {
+	case QM_DSCP_POLICY_QUERY:
+		hostapd_handle_dscp_policy_query(hapd, sta, pos, end - pos);
+		break;
+	case QM_DSCP_POLICY_RESP:
+		hostapd_handle_dscp_policy_response(hapd, sta, pos, end - pos);
+		break;
+	default:
+		wpa_printf(MSG_DEBUG, "QM Action: Unknown subtype %u", subtype);
+		break;
+	}
+}
+#endif /* CONFIG_ROBUST_AV */
+
+
 static int hostapd_action_vs(struct hostapd_data *hapd,
 			     struct sta_info *sta,
 			     const struct ieee80211_mgmt *mgmt, size_t len,
@@ -7871,6 +8030,16 @@ static int hostapd_action_vs(struct hostapd_data *hapd,
 	case WFA_CAPAB_VENDOR_TYPE:
 		hostapd_wfa_capab(hapd, sta, pos, end);
 		return 0;
+#ifdef CONFIG_ROBUST_AV
+	case QM_ACTION_VENDOR_TYPE:
+		if (!protected) {
+			wpa_printf(MSG_DEBUG,
+				   "DSCP: Ignoring unprotected frame");
+			return -1;
+		}
+		hostapd_dscp_action(hapd, sta, pos, end);
+		return 0;
+#endif /* CONFIG_ROBUST_AV */
 	default:
 		wpa_printf(MSG_DEBUG,
 			   "Ignore unknown Vendor Specific Action frame OUI/type %08x%s",
@@ -8696,6 +8865,27 @@ skip_update:
 		os_free(sta->pending_eapol_rx);
 		sta->pending_eapol_rx = NULL;
 	}
+
+#ifdef CONFIG_ROBUST_AV
+	if (hapd->conf->enable_dscp_policy_capa && sta &&
+	    (sta->flags & WLAN_STA_DSCP_POLICY) && sta->num_dscp_policies > 0) {
+		int *policy_ids = NULL;
+		size_t num_policies = 0;
+		unsigned int i;
+
+		policy_ids = os_calloc(sta->num_dscp_policies, sizeof(int));
+		if (!policy_ids)
+			return;
+
+		for (i = 0; i < sta->num_dscp_policies; i++)
+			policy_ids[num_policies++] =
+				sta->policies[i]->policy_id;
+
+		hostapd_send_unsolicited_dscp_policy_request(
+			hapd, sta, 0, policy_ids, num_policies);
+		os_free(policy_ids);
+	}
+#endif /* CONFIG_ROBUST_AV */
 
 handle_ml:
 	hostapd_ml_handle_assoc_cb(hapd, sta, ok);
@@ -9556,6 +9746,9 @@ static bool hostapd_rnr_get_bss_info(struct hostapd_data *hapd,
 	struct hostapd_data *bss;
 	bool ap_mld = false;
 	u8 tmp_match_idx = 255;
+	enum oper_chan_width bss_chwidth;
+	int secondary_channel;
+	u8 seg0, seg1;
 
 	if (!hapd->iface || i >= hapd->iface->num_bss || !op_class || !channel)
 		return false;
@@ -9580,10 +9773,16 @@ static bool hostapd_rnr_get_bss_info(struct hostapd_data *hapd,
 			     mld_update, reporting_hapd, bss, match_idx))
 		return false;
 
+	hostapd_get_oper_chan_info_of_bss(bss, &bss_chwidth, &seg0, &seg1);
+	secondary_channel = bss->iconf->secondary_channel;
+
+	if (seg0 == bss->iconf->channel &&
+	    bss_chwidth == CONF_OPER_CHWIDTH_USE_HT)
+		secondary_channel = 0;
+
 	if (ieee80211_freq_to_channel_ext(
 		    bss->iface->freq,
-		    bss->iconf->secondary_channel,
-		    hostapd_get_oper_chan_width_of_bss(bss),
+		    secondary_channel, bss_chwidth,
 		    op_class, channel) == NUM_HOSTAPD_MODES)
 		return false;
 

@@ -204,6 +204,8 @@ static int hostapd_update_sta_links_status(struct hostapd_data *hapd,
 		}
 
 		ie_len = 2 + subelem_defrag_len;
+		if ((size_t) num_frag_subelems * 2 > rem_len)
+			break;
 		rem_len -= num_frag_subelems * 2;
 
 		if (rem_len < ie_len)
@@ -1527,10 +1529,9 @@ void hostapd_acs_channel_selected(struct hostapd_data *hapd,
 
 			if (mode->mode == acs_res->hw_mode) {
 				if (hapd->iface->freq > 0 &&
-				    !hw_get_chan(mode->mode,
-						 hapd->iface->freq,
-						 hapd->iface->hw_features,
-						 hapd->iface->num_hw_features))
+				    !hw_mode_get_channel(mode,
+							 hapd->iface->freq,
+							 NULL))
 					continue;
 				hapd->iface->current_mode = mode;
 				break;
