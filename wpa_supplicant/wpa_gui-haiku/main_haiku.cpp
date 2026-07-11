@@ -36,6 +36,7 @@ extern "C" {
 #include "utils/common.h"
 #include "utils/eloop.h"
 #include "common/defs.h"
+#include "common/nan_de.h"
 
 #include "../config.h"
 #include "../notify.h"
